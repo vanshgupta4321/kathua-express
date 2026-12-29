@@ -144,9 +144,15 @@ export async function POST(request: Request) {
     10 * 60 * 1000
   );
   if (!rl.allowed) {
+    const status = rl.backend === "fail-closed" ? 503 : 429;
     return NextResponse.json(
-      { error: "Too many social publish requests. Please wait a few minutes." },
-      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+      {
+        error:
+          status === 503
+            ? "Rate-limit service temporarily unavailable. Please retry shortly."
+            : "Too many social publish requests. Please wait a few minutes.",
+      },
+      { status, headers: { "Retry-After": String(rl.retryAfterSec) } }
     );
   }
 

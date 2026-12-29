@@ -77,7 +77,6 @@ revoke all on public.admin_users, public.posts, public.utilities, public.citizen
 grant usage on schema public to anon, authenticated;
 grant select (id, title, excerpt, summary_bullets, body, source, url, tehsil, category, image_url, lang, is_official, is_kathua_priority, published_at) on public.posts to anon;
 grant select on public.utilities, public.citizen_issues to anon;
-grant insert on public.citizen_issues to anon;
 grant select on public.admin_users, public.posts, public.utilities, public.citizen_issues to authenticated;
 grant insert, update, delete on public.posts, public.utilities, public.citizen_issues to authenticated;
 
@@ -200,11 +199,9 @@ create policy "Authenticated can read approved or admin citizen issues"
     )
   );
 
+-- Direct anonymous inserts are intentionally disabled; all public submissions
+-- route strictly through server-side POST /api/awaaz using SUPABASE_SERVICE_ROLE_KEY.
 drop policy if exists "Public can submit citizen issues" on public.citizen_issues;
-create policy "Public can submit citizen issues"
-  on public.citizen_issues for insert
-  to anon
-  with check (status = 'Reported' and is_approved = false);
 
 drop policy if exists "Admin can insert citizen issues" on public.citizen_issues;
 create policy "Admin can insert citizen issues"

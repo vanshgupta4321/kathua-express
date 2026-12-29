@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { TEHSILS } from "@/lib/kathua-data";
 import {
@@ -7,7 +8,6 @@ import {
   validateSameOrigin,
 } from "@/lib/security";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 const ALLOWED_TEHSILS = TEHSILS.filter((t) => t !== "All");
 const SUBMIT_LIMIT = 6;
@@ -24,15 +24,35 @@ export async function POST(request: Request) {
     SUBMIT_WINDOW_MS
   );
   if (!rl.allowed) {
+    const status = rl.backend === "fail-closed" ? 503 : 429;
     return NextResponse.json(
-      { error: "Too many submissions. Please wait a few minutes before reporting again." },
-      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+      {
+        error:
+          status === 503
+            ? "Submission service is temporarily busy. Please try again shortly."
+            : "Too many submissions. Please wait a few minutes before reporting again.",
+      },
+      { status, headers: { "Retry-After": String(rl.retryAfterSec) } }
     );
   }
 
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       { error: "Database is not configured." },
+      { status: 503 }
+    );
+  }
+
+  // Strictly use the server-only service-role key so direct anonymous INSERTs
+  // to public.citizen_issues stay revoked in Postgres RLS.
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!supabaseUrl || !serviceKey) {
+    return NextResponse.json(
+      {
+        error:
+          "Issue submissions are temporarily unavailable. Server credentials are not configured.",
+      },
       { status: 503 }
     );
   }
@@ -76,25 +96,21 @@ export async function POST(request: Request) {
     );
   }
 
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return NextResponse.json(
-      { error: "Database client unavailable." },
-      { status: 503 }
-    );
-  }
+  const supabase = createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 
   const id = `awz-${Date.now().toString(36)}-${crypto
     .randomBytes(4)
     .toString("hex")}`;
 
-  const supabaseBase = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? "").replace(/\/$/, "");
-  const allowedPrefix = supabaseBase
-    ? `${supabaseBase}/storage/v1/object/public/awaaz-images/`
-    : "";
+  const supabaseBase = supabaseUrl.replace(/\/$/, "");
+  const allowedPrefix = `${supabaseBase}/storage/v1/object/public/awaaz-images/reports/`;
   const rawImageUrl = body?.imageUrl?.trim() || null;
   const imageUrl =
-    rawImageUrl && allowedPrefix && rawImageUrl.startsWith(allowedPrefix)
+    rawImageUrl &&
+    rawImageUrl.startsWith(allowedPrefix) &&
+    !rawImageUrl.includes("..")
       ? rawImageUrl
       : null;
 

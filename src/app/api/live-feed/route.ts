@@ -24,9 +24,15 @@ export async function GET(request: Request) {
           5 * 60 * 1000
         );
         if (!rl.allowed) {
+          const status = rl.backend === "fail-closed" ? 503 : 429;
           return NextResponse.json(
-            { error: "Too many refresh requests. Please wait a moment." },
-            { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+            {
+              error:
+                status === 503
+                  ? "Rate-limit service temporarily unavailable. Please retry shortly."
+                  : "Too many refresh requests. Please wait a moment.",
+            },
+            { status, headers: { "Retry-After": String(rl.retryAfterSec) } }
           );
         }
         bypassCache = true;

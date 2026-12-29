@@ -11,9 +11,15 @@ export async function GET(request: Request) {
     5 * 60 * 1000
   );
   if (!rl.allowed) {
+    const status = rl.backend === "fail-closed" ? 503 : 429;
     return NextResponse.json(
-      { error: "Too many requests. Please try again shortly." },
-      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+      {
+        error:
+          status === 503
+            ? "Service temporarily busy. Please try again shortly."
+            : "Too many requests. Please try again shortly.",
+      },
+      { status, headers: { "Retry-After": String(rl.retryAfterSec) } }
     );
   }
 
