@@ -1,9 +1,6 @@
 import type { Metadata } from "next";
 import PodcastDirectRedirect from "@/components/PodcastDirectRedirect";
-
-const SITE_URL =
-  process.env.NEXT_PUBLIC_SITE_URL?.trim().replace(/\/$/, "") ||
-  "https://kathua-express.vercel.app";
+import { SITE_URL } from "@/lib/posts";
 
 const OG_IMAGE_URL = `${SITE_URL}/images/rj-rajesh-podcast-poster.jpg`;
 
