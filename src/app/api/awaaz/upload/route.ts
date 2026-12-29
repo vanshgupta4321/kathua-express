@@ -2,13 +2,12 @@ import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import {
-  checkRateLimit,
+  checkDistributedRateLimit,
   getClientIp,
   validateImageUpload,
   validateSameOrigin,
 } from "@/lib/security";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 const MAX_AWAAZ_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB
 const UPLOAD_LIMIT = 8;
@@ -19,7 +18,11 @@ export async function POST(request: Request) {
   if (originError) return originError;
 
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`awaaz-upload:${ip}`, UPLOAD_LIMIT, UPLOAD_WINDOW_MS);
+  const rl = await checkDistributedRateLimit(
+    `awaaz-upload:${ip}`,
+    UPLOAD_LIMIT,
+    UPLOAD_WINDOW_MS
+  );
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Too many uploads. Please wait a few minutes and try again." },
@@ -30,6 +33,21 @@ export async function POST(request: Request) {
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       { error: "Storage is not configured." },
+      { status: 503 }
+    );
+  }
+
+  // Strictly require the server-side service role key so direct anonymous
+  // Storage uploads stay completely disabled in Postgres RLS.
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  if (!supabaseUrl || !serviceKey) {
+    return NextResponse.json(
+      {
+        error:
+          "Image uploads are temporarily unavailable. Server storage credentials are not configured.",
+      },
       { status: 503 }
     );
   }
@@ -52,22 +70,9 @@ export async function POST(request: Request) {
     );
   }
 
-  // Prefer server-side service role key when configured so direct anon Storage writes
-  // can be fully revoked via migration. Falls back to server anon client otherwise.
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  const storageClient = serviceKey
-    ? createClient(supabaseUrl, serviceKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      })
-    : await createSupabaseServerClient();
-
-  if (!storageClient) {
-    return NextResponse.json(
-      { error: "Storage client unavailable." },
-      { status: 503 }
-    );
-  }
+  const storageClient = createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 
   const path = `reports/${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${validated.ext}`;
 

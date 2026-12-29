@@ -1,7 +1,8 @@
+import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { TEHSILS } from "@/lib/kathua-data";
 import {
-  checkRateLimit,
+  checkDistributedRateLimit,
   getClientIp,
   validateSameOrigin,
 } from "@/lib/security";
@@ -17,7 +18,11 @@ export async function POST(request: Request) {
   if (originError) return originError;
 
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`awaaz-submit:${ip}`, SUBMIT_LIMIT, SUBMIT_WINDOW_MS);
+  const rl = await checkDistributedRateLimit(
+    `awaaz-submit:${ip}`,
+    SUBMIT_LIMIT,
+    SUBMIT_WINDOW_MS
+  );
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Too many submissions. Please wait a few minutes before reporting again." },
@@ -79,9 +84,9 @@ export async function POST(request: Request) {
     );
   }
 
-  const id = `awz-${Date.now().toString(36)}-${Math.random()
-    .toString(36)
-    .slice(2, 6)}`;
+  const id = `awz-${Date.now().toString(36)}-${crypto
+    .randomBytes(4)
+    .toString("hex")}`;
 
   const supabaseBase = (process.env.NEXT_PUBLIC_SUPABASE_URL ?? "").replace(/\/$/, "");
   const allowedPrefix = supabaseBase

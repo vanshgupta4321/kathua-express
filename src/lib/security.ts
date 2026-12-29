@@ -101,15 +101,22 @@ function pruneExpiredBuckets(now: number, maxWindowMs: number) {
   }
 }
 
+export interface RateLimitResult {
+  allowed: boolean;
+  remaining: number;
+  retryAfterSec: number;
+  backend: "upstash" | "memory";
+}
+
 /**
  * In-memory sliding-window rate limiter (defense-in-depth for single-instance
- * & local environments; pair with Vercel Firewall / Upstash Redis for global limits).
+ * & local environments; pair with Upstash Redis / Vercel Firewall for global limits).
  */
 export function checkRateLimit(
   key: string,
   limit: number,
   windowMs: number
-): { allowed: boolean; remaining: number; retryAfterSec: number } {
+): RateLimitResult {
   const now = Date.now();
   pruneExpiredBuckets(now, windowMs);
 
@@ -120,7 +127,7 @@ export function checkRateLimit(
     const oldest = bucket.timestamps[0];
     const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
     buckets.set(key, bucket);
-    return { allowed: false, remaining: 0, retryAfterSec };
+    return { allowed: false, remaining: 0, retryAfterSec, backend: "memory" };
   }
 
   bucket.timestamps.push(now);
@@ -129,7 +136,95 @@ export function checkRateLimit(
     allowed: true,
     remaining: Math.max(0, limit - bucket.timestamps.length),
     retryAfterSec: 0,
+    backend: "memory",
   };
+}
+
+export function isDistributedRateLimitConfigured(): boolean {
+  return Boolean(
+    process.env.UPSTASH_REDIS_REST_URL?.trim() &&
+      process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+  );
+}
+
+/**
+ * Distributed fixed-window rate limiter backed by Upstash Redis REST API
+ * (zero extra dependencies). Uses an atomic pipeline (INCR + PEXPIRE NX + PTTL).
+ * Falls back cleanly to in-memory limiting when Upstash env vars are absent or
+ * temporarily unreachable, reporting which backend enforced the decision.
+ */
+export async function checkDistributedRateLimit(
+  key: string,
+  limit: number,
+  windowMs: number
+): Promise<RateLimitResult> {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/$/, "");
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+  if (!url || !token) {
+    return checkRateLimit(key, limit, windowMs);
+  }
+
+  const redisKey = `tke:rl:${key}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+
+  try {
+    const res = await fetch(`${url}/pipeline`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify([
+        ["INCR", redisKey],
+        ["PEXPIRE", redisKey, windowMs, "NX"],
+        ["PTTL", redisKey],
+      ]),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      return checkRateLimit(key, limit, windowMs);
+    }
+
+    const data = (await res.json().catch(() => null)) as Array<{
+      result?: unknown;
+      error?: string;
+    }> | null;
+
+    const count = Number(data?.[0]?.result);
+    const pttl = Number(data?.[2]?.result);
+    if (!Number.isFinite(count) || data?.[0]?.error) {
+      return checkRateLimit(key, limit, windowMs);
+    }
+
+    const retryAfterSec =
+      Number.isFinite(pttl) && pttl > 0
+        ? Math.max(1, Math.ceil(pttl / 1000))
+        : Math.max(1, Math.ceil(windowMs / 1000));
+
+    if (count > limit) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec,
+        backend: "upstash",
+      };
+    }
+
+    return {
+      allowed: true,
+      remaining: Math.max(0, limit - count),
+      retryAfterSec: 0,
+      backend: "upstash",
+    };
+  } catch {
+    return checkRateLimit(key, limit, windowMs);
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 const ALLOWED_IMAGE_MIME: Record<string, { ext: string; mime: string }> = {

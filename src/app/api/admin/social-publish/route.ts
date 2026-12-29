@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { validateSameOrigin } from "@/lib/security";
+import { SITE_URL } from "@/lib/posts";
+import {
+  checkDistributedRateLimit,
+  getClientIp,
+  validateSameOrigin,
+} from "@/lib/security";
 import { requireAdminUser } from "@/lib/supabase/auth";
 
 const DEFAULT_GRAPH_VERSION = "v25.0";
@@ -133,6 +138,18 @@ export async function POST(request: Request) {
   const auth = await requireAdminUser();
   if (!auth.ok) return auth.response;
 
+  const rl = await checkDistributedRateLimit(
+    `social-publish:${auth.user.id}:${getClientIp(request)}`,
+    12,
+    10 * 60 * 1000
+  );
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Too many social publish requests. Please wait a few minutes." },
+      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+    );
+  }
+
   const pageId = process.env.META_PAGE_ID?.trim();
   const configuredToken =
     process.env.META_PAGE_ACCESS_TOKEN?.trim() ||
@@ -204,12 +221,11 @@ export async function POST(request: Request) {
   const excerpt = (body?.excerpt ?? "").trim().slice(0, 400);
   const tehsil = (body?.tehsil ?? "Kathua").trim().slice(0, 60);
   const category = (body?.category ?? "News").trim().slice(0, 60);
-  const siteBase =
-    process.env.NEXT_PUBLIC_SITE_URL?.trim() || "https://kathua-express.vercel.app";
+  const siteBase = SITE_URL;
   const rawArticleUrl = (body?.articleUrl ?? "").trim();
   const articleUrl = isSafeHttpUrl(rawArticleUrl)
     ? rawArticleUrl
-    : `${siteBase.replace(/\/$/, "")}${rawArticleUrl.startsWith("/") ? rawArticleUrl : "/"}`;
+    : `${siteBase}${rawArticleUrl.startsWith("/") ? rawArticleUrl : "/"}`;
   const imageUrl = isPublicImageUrl(body?.imageUrl) ? body!.imageUrl!.trim() : "";
 
   const caption = buildSocialCaption({
