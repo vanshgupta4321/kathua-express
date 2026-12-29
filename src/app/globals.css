@@ -1,26 +1,142 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg-paper: #faf9f6;
+  --bg-card: #ffffff;
+  --bg-subtle: #f3f2ee;
+  --text-ink: #111827;
+  --text-muted: #4b5563;
+  --brand-crimson: #c81e1e;
+  --brand-crimson-dark: #991b1b;
+  --border-subtle: #e5e7eb;
+}
+
+.dark {
+  --bg-paper: #0e1116;
+  --bg-card: #161b22;
+  --bg-subtle: #1e242e;
+  --text-ink: #f3f4f6;
+  --text-muted: #9ca3af;
+  --brand-crimson: #ef4444;
+  --brand-crimson-dark: #dc2626;
+  --border-subtle: #262c36;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-background: var(--bg-paper);
+  --color-foreground: var(--text-ink);
+  --font-sans: var(--font-jakarta), var(--font-devanagari), system-ui, sans-serif;
+  --font-serif: var(--font-serif-editorial), Georgia, serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  scroll-behavior: smooth;
+  -webkit-tap-highlight-color: transparent;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--bg-paper);
+  color: var(--text-ink);
+  font-family: var(--font-sans);
+  overflow-x: clip;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+/* Hide scrollbars cleanly for horizontal mobile chip rails */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Safe area bottom padding for notched phones & gesture bars */
+.pb-safe {
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+}
+
+/* Smooth GPU-accelerated infinite horizontal news ticker */
+@keyframes ticker-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-ticker {
+  display: flex;
+  width: max-content;
+  animation: ticker-scroll 28s linear infinite;
+  will-change: transform;
+}
+
+.animate-ticker:hover,
+.animate-ticker:focus-within,
+.animate-ticker:active {
+  animation-play-state: paused;
+}
+
+/* Broadcast radar ping for LIVE indicators */
+@keyframes live-radar {
+  0% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  75%,
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+.animate-live-radar {
+  animation: live-radar 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* Editorial audio broadcast equalizer bars (for TTS Listen state) */
+@keyframes eq-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-eq-1 {
+  animation: eq-bar 0.7s ease-in-out infinite;
+  transform-origin: bottom;
+}
+.animate-eq-2 {
+  animation: eq-bar 0.55s ease-in-out 0.15s infinite;
+  transform-origin: bottom;
+}
+.animate-eq-3 {
+  animation: eq-bar 0.65s ease-in-out 0.3s infinite;
+  transform-origin: bottom;
+}
+
+/* Prevent homepage flash before the full-screen broadcast intro mounts */
+html.ke-intro-pending::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: #04050a;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ticker,
+  .animate-live-radar,
+  .animate-eq-1,
+  .animate-eq-2,
+  .animate-eq-3 {
+    animation: none !important;
+  }
 }
