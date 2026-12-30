@@ -2,15 +2,16 @@ import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import {
-  checkRateLimit,
+  checkDistributedRateLimit,
   getClientIp,
+  readRequestBodyWithLimit,
   validateImageUpload,
   validateSameOrigin,
 } from "@/lib/security";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
 
-const MAX_AWAAZ_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_AWAAZ_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB file cap
+const MAX_MULTIPART_BYTES = MAX_AWAAZ_IMAGE_BYTES + 64 * 1024; // 2 MB + multipart overhead
 const UPLOAD_LIMIT = 8;
 const UPLOAD_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -19,11 +20,21 @@ export async function POST(request: Request) {
   if (originError) return originError;
 
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`awaaz-upload:${ip}`, UPLOAD_LIMIT, UPLOAD_WINDOW_MS);
+  const rl = await checkDistributedRateLimit(
+    `awaaz-upload:${ip}`,
+    UPLOAD_LIMIT,
+    UPLOAD_WINDOW_MS
+  );
   if (!rl.allowed) {
+    const status = rl.backend === "fail-closed" ? 503 : 429;
     return NextResponse.json(
-      { error: "Too many uploads. Please wait a few minutes and try again." },
-      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+      {
+        error:
+          status === 503
+            ? "Upload service is temporarily busy. Please try again shortly."
+            : "Too many uploads. Please wait a few minutes and try again.",
+      },
+      { status, headers: { "Retry-After": String(rl.retryAfterSec) } }
     );
   }
 
@@ -34,9 +45,50 @@ export async function POST(request: Request) {
     );
   }
 
-  const formData = await request.formData().catch(() => null);
-  const file = formData?.get("file");
+  // Strictly require the server-side service role key so direct anonymous
+  // Storage uploads stay completely disabled in Postgres RLS.
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
 
+  if (!supabaseUrl || !serviceKey) {
+    return NextResponse.json(
+      {
+        error:
+          "Image uploads are temporarily unavailable. Server storage credentials are not configured.",
+      },
+      { status: 503 }
+    );
+  }
+
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("multipart/form-data")) {
+    return NextResponse.json(
+      { error: "Expected multipart/form-data upload request." },
+      { status: 415 }
+    );
+  }
+
+  // Enforce strict byte cap BEFORE buffering or parsing multipart form data
+  const bounded = await readRequestBodyWithLimit(request, MAX_MULTIPART_BYTES);
+  if (!bounded.ok) {
+    return NextResponse.json(
+      { error: bounded.error },
+      { status: bounded.status }
+    );
+  }
+
+  const safeBody = bounded.body.buffer.slice(
+    bounded.body.byteOffset,
+    bounded.body.byteOffset + bounded.body.byteLength
+  ) as ArrayBuffer;
+
+  const formData = await new Response(safeBody, {
+    headers: { "content-type": contentType },
+  })
+    .formData()
+    .catch(() => null);
+
+  const file = formData?.get("file");
   if (!(file instanceof File)) {
     return NextResponse.json(
       { error: "Image file is required." },
@@ -52,22 +104,9 @@ export async function POST(request: Request) {
     );
   }
 
-  // Prefer server-side service role key when configured so direct anon Storage writes
-  // can be fully revoked via migration. Falls back to server anon client otherwise.
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  const storageClient = serviceKey
-    ? createClient(supabaseUrl, serviceKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      })
-    : await createSupabaseServerClient();
-
-  if (!storageClient) {
-    return NextResponse.json(
-      { error: "Storage client unavailable." },
-      { status: 503 }
-    );
-  }
+  const storageClient = createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 
   const path = `reports/${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${validated.ext}`;
 

@@ -4,6 +4,7 @@ import {
   Noto_Sans_Devanagari,
   Source_Serif_4,
 } from "next/font/google";
+import { SITE_URL } from "@/lib/posts";
 import "./globals.css";
 
 const jakarta = Plus_Jakarta_Sans({
@@ -25,6 +26,10 @@ const serifEditorial = Source_Serif_4({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
+  alternates: {
+    canonical: "/",
+  },
   title: {
     default: "The Kathua Express — Hyperlocal News, NH-44 & Civic Tracker",
     template: "%s | The Kathua Express",

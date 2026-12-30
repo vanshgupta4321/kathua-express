@@ -70,17 +70,44 @@ export default async function ArticlePage({
   // 1. Live Supabase published (or past-scheduled) article
   const dbArticle = await getPublicPostBySlug(slug);
   if (dbArticle) {
+    const canonicalUrl = getCanonicalArticleUrl(dbArticle.slug);
     const related = await getRelatedPublicPosts(
       dbArticle.slug,
       dbArticle.category,
       4
     );
+    const jsonLd = {
+      "@context": "https://schema.org",
+      "@type": "NewsArticle",
+      headline: dbArticle.title,
+      description: dbArticle.excerpt || dbArticle.title,
+      datePublished: dbArticle.published_at,
+      dateModified: dbArticle.updated_at || dbArticle.published_at,
+      mainEntityOfPage: canonicalUrl,
+      inLanguage: dbArticle.lang === "hi" ? "hi-IN" : "en-IN",
+      ...(dbArticle.image_url ? { image: [dbArticle.image_url] } : {}),
+      author: {
+        "@type": "Organization",
+        name: dbArticle.source || "The Kathua Express",
+      },
+      publisher: {
+        "@type": "Organization",
+        name: "The Kathua Express",
+        url: new URL(canonicalUrl).origin,
+      },
+    };
     return (
       <AppShell>
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{
+            __html: JSON.stringify(jsonLd).replace(/</g, "\\u003c"),
+          }}
+        />
         <DbArticleReaderClient
           article={dbArticle}
           related={related}
-          canonicalUrl={getCanonicalArticleUrl(dbArticle.slug)}
+          canonicalUrl={canonicalUrl}
         />
       </AppShell>
     );

@@ -77,7 +77,6 @@ revoke all on public.admin_users, public.posts, public.utilities, public.citizen
 grant usage on schema public to anon, authenticated;
 grant select (id, title, excerpt, summary_bullets, body, source, url, tehsil, category, image_url, lang, is_official, is_kathua_priority, published_at) on public.posts to anon;
 grant select on public.utilities, public.citizen_issues to anon;
-grant insert on public.citizen_issues to anon;
 grant select on public.admin_users, public.posts, public.utilities, public.citizen_issues to authenticated;
 grant insert, update, delete on public.posts, public.utilities, public.citizen_issues to authenticated;
 
@@ -200,11 +199,9 @@ create policy "Authenticated can read approved or admin citizen issues"
     )
   );
 
+-- Direct anonymous inserts are intentionally disabled; all public submissions
+-- route strictly through server-side POST /api/awaaz using SUPABASE_SERVICE_ROLE_KEY.
 drop policy if exists "Public can submit citizen issues" on public.citizen_issues;
-create policy "Public can submit citizen issues"
-  on public.citizen_issues for insert
-  to anon, authenticated
-  with check (status = 'Reported' and is_approved = false);
 
 drop policy if exists "Admin can insert citizen issues" on public.citizen_issues;
 create policy "Admin can insert citizen issues"
@@ -330,15 +327,9 @@ create policy "Public can view awaaz images"
   to anon, authenticated
   using (bucket_id = 'awaaz-images');
 
+-- Direct anonymous uploads are intentionally disabled; all citizen photo uploads
+-- route through server-side POST /api/awaaz/upload using SUPABASE_SERVICE_ROLE_KEY.
 drop policy if exists "Public can upload awaaz images" on storage.objects;
-create policy "Public can upload awaaz images"
-  on storage.objects for insert
-  to anon, authenticated
-  with check (
-    bucket_id = 'awaaz-images'
-    and name like 'reports/%'
-    and lower(storage.extension(name)) in ('jpg', 'jpeg', 'png', 'webp')
-  );
 
 drop policy if exists "Admin can delete awaaz images" on storage.objects;
 create policy "Admin can delete awaaz images"
@@ -502,6 +493,16 @@ create index if not exists posts_scheduled_idx
   on public.posts (status, scheduled_at) where status = 'scheduled';
 create index if not exists posts_created_by_idx
   on public.posts (created_by);
+create index if not exists citizen_issues_public_idx
+  on public.citizen_issues (is_approved, created_at desc);
+create index if not exists utilities_sort_idx
+  on public.utilities (sort_order asc, id asc);
+create index if not exists fact_checks_active_sort_idx
+  on public.fact_checks (is_active, sort_order asc, updated_at desc);
+create index if not exists power_alerts_active_sort_idx
+  on public.power_alerts (is_active, sort_order asc, updated_at desc);
+create index if not exists emergency_contacts_sort_idx
+  on public.emergency_contacts (sort_order asc, updated_at desc);
 
 grant select (
   id, slug, title, excerpt, summary_bullets, body, source, url, tehsil, category,

@@ -590,7 +590,9 @@ export default function AdminDashboardPage() {
       const articleUrl =
         post.url && post.url.startsWith("http")
           ? post.url
-          : "https://kathua-express.vercel.app/";
+          : post.slug
+          ? `${window.location.origin}/news/${encodeURIComponent(post.slug)}`
+          : `${window.location.origin}/`;
       const sRes = await fetch("/api/admin/social-publish", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

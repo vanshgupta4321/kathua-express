@@ -79,10 +79,55 @@ export function validateSameOrigin(request: Request): NextResponse | null {
   return null;
 }
 
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const IPV6_REGEX =
+  /^(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^::1$|^::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}$|^(?:[0-9a-fA-F]{1,4}:){1,6}:(?:[0-9a-fA-F]{1,4}:){0,4}[0-9a-fA-F]{1,4}$|^(?:[0-9a-fA-F]{1,4}:){1,7}:$/;
+
+function normalizeValidIp(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!trimmed || trimmed.length > 45) return null;
+  if (IPV4_REGEX.test(trimmed)) return trimmed;
+  if (trimmed.startsWith("::ffff:") && IPV4_REGEX.test(trimmed.slice(7))) {
+    return trimmed.slice(7);
+  }
+  if (IPV6_REGEX.test(trimmed)) return trimmed;
+  return null;
+}
+
+function pickRightmostValidIp(headerValue?: string | null): string | null {
+  if (!headerValue) return null;
+  const parts = headerValue.split(",");
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const ip = normalizeValidIp(parts[i]);
+    if (ip) return ip;
+  }
+  return null;
+}
+
+/**
+ * Extracts client IP safely without trusting attacker-prepended X-Forwarded-For entries:
+ * 1. x-vercel-forwarded-for (overwritten by Vercel edge proxy; rightmost valid hop)
+ * 2. x-real-ip (overwritten by Vercel / standard reverse proxies)
+ * 3. x-forwarded-for (rightmost valid hop appended by trusted ingress, never index 0)
+ * 4. "unknown" shared bucket so invalid/missing headers cannot rotate rate-limit keys
+ */
 export function getClientIp(request: Request): string {
-  const xff = request.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim() || "unknown";
-  return request.headers.get("x-real-ip")?.trim() || "unknown";
+  const vercelIp = pickRightmostValidIp(
+    request.headers.get("x-vercel-forwarded-for")
+  );
+  if (vercelIp) return vercelIp;
+
+  const realIp = normalizeValidIp(request.headers.get("x-real-ip"));
+  if (realIp) return realIp;
+
+  const xffRightmost = pickRightmostValidIp(
+    request.headers.get("x-forwarded-for")
+  );
+  if (xffRightmost) return xffRightmost;
+
+  return "unknown";
 }
 
 interface RateLimitBucket {
@@ -91,6 +136,7 @@ interface RateLimitBucket {
 
 const MAX_BUCKETS = 2000;
 const buckets = new Map<string, RateLimitBucket>();
+let loggedUnconfiguredWarning = false;
 
 function pruneExpiredBuckets(now: number, maxWindowMs: number) {
   if (buckets.size < MAX_BUCKETS) return;
@@ -101,15 +147,68 @@ function pruneExpiredBuckets(now: number, maxWindowMs: number) {
   }
 }
 
+export type RateLimitBackend =
+  | "upstash"
+  | "memory"
+  | "memory-unconfigured"
+  | "memory-degraded"
+  | "fail-closed";
+
+export type RateLimitDegradedReason =
+  | "not_configured"
+  | "upstash_http_error"
+  | "upstash_pipeline_error"
+  | "upstash_missing_ttl"
+  | "upstash_timeout"
+  | "upstash_network_error";
+
+export interface RateLimitResult {
+  allowed: boolean;
+  remaining: number;
+  retryAfterSec: number;
+  backend: RateLimitBackend;
+  degraded: boolean;
+  reason?: RateLimitDegradedReason;
+}
+
+export interface DistributedRateLimitOptions {
+  /** Return 503-signal failure when Redis is configured but unreachable/erroring. */
+  failClosedOnError?: boolean;
+  /** Override fetch implementation for unit tests. */
+  fetchImpl?: typeof fetch;
+  /** Request timeout in ms (default 2500). */
+  timeoutMs?: number;
+}
+
+function logRateLimitEvent(
+  level: "warn" | "error",
+  payload: {
+    event: string;
+    scope: string;
+    reason: RateLimitDegradedReason;
+    backend: RateLimitBackend;
+    httpStatus?: number;
+  }
+) {
+  // Never log tokens, full Redis URLs, or raw client IP addresses
+  const line = JSON.stringify({
+    level,
+    ts: new Date().toISOString(),
+    ...payload,
+  });
+  if (level === "error") console.error(line);
+  else console.warn(line);
+}
+
 /**
  * In-memory sliding-window rate limiter (defense-in-depth for single-instance
- * & local environments; pair with Vercel Firewall / Upstash Redis for global limits).
+ * & local environments; NOT equivalent to distributed Redis protection).
  */
 export function checkRateLimit(
   key: string,
   limit: number,
   windowMs: number
-): { allowed: boolean; remaining: number; retryAfterSec: number } {
+): RateLimitResult {
   const now = Date.now();
   pruneExpiredBuckets(now, windowMs);
 
@@ -120,7 +219,13 @@ export function checkRateLimit(
     const oldest = bucket.timestamps[0];
     const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
     buckets.set(key, bucket);
-    return { allowed: false, remaining: 0, retryAfterSec };
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSec,
+      backend: "memory",
+      degraded: true,
+    };
   }
 
   bucket.timestamps.push(now);
@@ -129,7 +234,272 @@ export function checkRateLimit(
     allowed: true,
     remaining: Math.max(0, limit - bucket.timestamps.length),
     retryAfterSec: 0,
+    backend: "memory",
+    degraded: true,
   };
+}
+
+export function isDistributedRateLimitConfigured(): boolean {
+  return Boolean(
+    process.env.UPSTASH_REDIS_REST_URL?.trim() &&
+      process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+  );
+}
+
+/**
+ * Distributed fixed-window rate limiter backed by Upstash Redis REST API
+ * (zero extra dependencies). Validates INCR, PEXPIRE, and PTTL pipeline results.
+ *
+ * Production fallback strategy (never silently disguised as distributed):
+ * - If Upstash env vars are unset: emits a single structured warning per process
+ *   and enforces in-memory limits tagged `backend: "memory-unconfigured"`.
+ * - If Upstash is configured but fails (HTTP error, command error, missing TTL,
+ *   timeout, network error): logs a structured error (no secrets/PII) and either
+ *   fails closed (`backend: "fail-closed"`) when `failClosedOnError` /
+ *   `RATE_LIMIT_FAIL_CLOSED=true` is enabled, or enforces a stricter 50%
+ *   per-instance emergency limit tagged `backend: "memory-degraded"`.
+ */
+export async function checkDistributedRateLimit(
+  key: string,
+  limit: number,
+  windowMs: number,
+  options?: DistributedRateLimitOptions
+): Promise<RateLimitResult> {
+  const scope = key.split(":")[0] || "unknown";
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/$/, "");
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+  if (!url || !token) {
+    if (!loggedUnconfiguredWarning) {
+      loggedUnconfiguredWarning = true;
+      logRateLimitEvent("warn", {
+        event: "rate_limit_unconfigured",
+        scope,
+        reason: "not_configured",
+        backend: "memory-unconfigured",
+      });
+    }
+    const local = checkRateLimit(key, limit, windowMs);
+    return {
+      ...local,
+      backend: "memory-unconfigured",
+      degraded: true,
+      reason: "not_configured",
+    };
+  }
+
+  const doFetch = options?.fetchImpl ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? 2500;
+  const failClosed =
+    options?.failClosedOnError === true ||
+    process.env.RATE_LIMIT_FAIL_CLOSED === "true";
+
+  const handleFailure = (
+    reason: RateLimitDegradedReason,
+    httpStatus?: number
+  ): RateLimitResult => {
+    const backend: RateLimitBackend = failClosed
+      ? "fail-closed"
+      : "memory-degraded";
+    logRateLimitEvent("error", {
+      event: "rate_limit_degraded",
+      scope,
+      reason,
+      backend,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+    });
+
+    if (failClosed) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec: 30,
+        backend: "fail-closed",
+        degraded: true,
+        reason,
+      };
+    }
+
+    // Stricter per-instance emergency limit while Redis is unreachable
+    const emergencyLimit = Math.max(1, Math.ceil(limit / 2));
+    const fallback = checkRateLimit(`degraded:${key}`, emergencyLimit, windowMs);
+    return {
+      ...fallback,
+      backend: "memory-degraded",
+      degraded: true,
+      reason,
+    };
+  };
+
+  const redisKey = `tke:rl:${key}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await doFetch(`${url}/pipeline`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify([
+        ["INCR", redisKey],
+        ["PEXPIRE", redisKey, windowMs, "NX"],
+        ["PTTL", redisKey],
+      ]),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      return handleFailure("upstash_http_error", res.status);
+    }
+
+    const data = (await res.json().catch(() => null)) as Array<{
+      result?: unknown;
+      error?: string;
+    }> | null;
+
+    if (!Array.isArray(data) || data.length < 3) {
+      return handleFailure("upstash_pipeline_error");
+    }
+
+    const [incrRes, pexpireRes, pttlRes] = data;
+    if (incrRes?.error || pexpireRes?.error || pttlRes?.error) {
+      return handleFailure("upstash_pipeline_error");
+    }
+
+    const count = Number(incrRes?.result);
+    const pttl = Number(pttlRes?.result);
+    if (!Number.isInteger(count) || count < 1) {
+      return handleFailure("upstash_pipeline_error");
+    }
+
+    if (!Number.isFinite(pttl) || pttl === -2) {
+      return handleFailure("upstash_missing_ttl");
+    }
+
+    // Repair keys that somehow lost their expiry so they never persist forever
+    let effectivePttl = pttl;
+    if (pttl === -1) {
+      effectivePttl = windowMs;
+      logRateLimitEvent("warn", {
+        event: "rate_limit_ttl_repaired",
+        scope,
+        reason: "upstash_missing_ttl",
+        backend: "upstash",
+      });
+      void doFetch(`${url}/pipeline`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify([["PEXPIRE", redisKey, windowMs]]),
+        cache: "no-store",
+      }).catch(() => {});
+    }
+
+    const retryAfterSec = Math.max(1, Math.ceil(effectivePttl / 1000));
+
+    if (count > limit) {
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSec,
+        backend: "upstash",
+        degraded: false,
+      };
+    }
+
+    return {
+      allowed: true,
+      remaining: Math.max(0, limit - count),
+      retryAfterSec: 0,
+      backend: "upstash",
+      degraded: false,
+    };
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === "AbortError" || err.name === "TimeoutError");
+    return handleFailure(
+      isTimeout ? "upstash_timeout" : "upstash_network_error"
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Reads a request body while strictly enforcing a byte cap BEFORE buffering
+ * the entire payload or invoking request.formData(). Protects against both
+ * oversized Content-Length and spoofed/chunked bodies.
+ */
+export async function readRequestBodyWithLimit(
+  request: Request,
+  maxBytes: number
+): Promise<
+  | { ok: true; body: Uint8Array }
+  | { ok: false; status: number; error: string }
+> {
+  const rawLength = request.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number(rawLength.trim());
+    if (!Number.isFinite(parsedLength) || parsedLength < 0 || !/^\d+$/.test(rawLength.trim())) {
+      return { ok: false, status: 400, error: "Invalid Content-Length header." };
+    }
+    if (parsedLength > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: "Upload request exceeds maximum allowed size.",
+      };
+    }
+  }
+
+  if (!request.body) {
+    return { ok: false, status: 400, error: "Request body is empty." };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 413,
+          error: "Upload request exceeds maximum allowed size.",
+        };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, error: "Failed to read upload request." };
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return { ok: false, status: 400, error: "Request body is empty." };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, body: combined };
 }
 
 const ALLOWED_IMAGE_MIME: Record<string, { ext: string; mime: string }> = {

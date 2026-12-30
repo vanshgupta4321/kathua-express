@@ -37,7 +37,8 @@ export async function GET(request: Request) {
       .from("citizen_issues")
       .select(ISSUE_COLUMNS)
       .order("is_approved", { ascending: true })
-      .order("created_at", { ascending: false });
+      .order("created_at", { ascending: false })
+      .limit(200);
 
     if (error) {
       return NextResponse.json(
@@ -65,7 +66,8 @@ export async function GET(request: Request) {
     .from("citizen_issues")
     .select(ISSUE_COLUMNS)
     .eq("is_approved", true)
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .limit(100);
 
   if (error) {
     return NextResponse.json(
@@ -203,8 +205,10 @@ export async function DELETE(request: Request) {
     if (idx !== -1) {
       const storagePath = decodeURIComponent(
         existing.image_url.slice(idx + marker.length)
-      );
-      await auth.supabase.storage.from("awaaz-images").remove([storagePath]);
+      ).split("?")[0];
+      if (storagePath.startsWith("reports/") && !storagePath.includes("..")) {
+        await auth.supabase.storage.from("awaaz-images").remove([storagePath]);
+      }
     }
   }
 
